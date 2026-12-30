@@ -189,6 +189,7 @@ const antsProj = supabase.createClient(ANTS_URL, ANTS_PUBLISHABLE, {
 const fmtBaht = (n, dflt='—') => (n == null || n === 0) ? dflt : Number(n).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
 const fmtLiter = (n, dflt='—') => (n == null || n === 0) ? dflt : Math.round(Number(n)).toLocaleString('en-US');
 const fmtDate = iso => { if (!iso) return ''; const [y,m,d] = iso.split('-'); return `${+d}/${+m}/${y}`; };
+const shortPlate = p => String(p || '').split('-').pop();
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 // เบิกเงินเดือนล่วงหน้า — จ่ายคนขับก่อนสิ้นเดือน ต้องหักตอนโอนเงินเดือน (ไม่งั้นจ่ายซ้ำ)
@@ -297,14 +298,17 @@ async function fetchTruckData(plate, p) {
   // เบิกตอน X.1 ก็ต้องมาหักตอนจ่ายเงินเดือนสิ้นเดือน (X.2) ไม่งั้นจ่ายซ้ำ
   const mStart = `${p.year}-${String(p.month).padStart(2,'0')}-01`;
   const mEnd   = `${p.year}-${String(p.month).padStart(2,'0')}-${lastDay(p.year, p.month)}`;
-  const [trips, outs, incs, extras, fp, adv] = await Promise.all([
+  const [trips, outs, incs, extras, fp, adv, xfers] = await Promise.all([
     sba.from('containers').select('*').eq('truck_plate', plate).gte('date_in', p.start).lte('date_in', p.end).order('date_in'),
     ths.from('outcomes').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end).order('date'),
     ths.from('incomes').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end),
     ths.from('extra_trips').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end).order('date'),
     ths.from('fuel_periods').select('*').eq('truck_plate', plate).eq('year', p.year).eq('month', p.month).eq('half', p.half).maybeSingle(),
     ths.from('outcomes').select('id,date,amount,note').eq('truck_plate', plate)
-       .eq('category', SALARY_ADVANCE_CAT).gte('date', mStart).lte('date', mEnd).order('date')
+       .eq('category', SALARY_ADVANCE_CAT).gte('date', mStart).lte('date', mEnd).order('date'),
+    // ถ่ายโอนน้ำมันระหว่างคัน — คันนี้เป็นได้ทั้งต้นทางและปลายทาง
+    ths.from('fuel_transfers').select('*').is('deleted_at', null).or(`from_plate.eq.${plate},to_plate.eq.${plate}`)
+       .gte('date', p.start).lte('date', p.end).order('date')
   ]);
   return {
     trips: trips.data || [],
@@ -312,7 +316,8 @@ async function fetchTruckData(plate, p) {
     incs: incs.data || [],
     extras: extras.data || [],
     fp: fp.data || null,
-    advances: adv.error ? [] : (adv.data || [])
+    advances: adv.error ? [] : (adv.data || []),
+    transfers: xfers.error ? [] : (xfers.data || [])
   };
 }
 
@@ -334,10 +339,15 @@ function computePay(truck, p, data) {
   const driverSalary = driverSalLogged > 0 ? driverSalLogged : salaryDue;
 
   // ── หักเบิกเงินเดือนล่วงหน้า (จ่ายไปแล้วระหว่างเดือน) ──
-  const advances = data.advances || [];
+  // ใบงวด .1 เห็นเฉพาะที่เบิกไปแล้ว ณ สิ้นรอบ (ที่เบิกวันที่ 16+ เป็นของงวด .2) — ดู dashboard.html
+  const advMonth = data.advances || [];
+  const advances = advMonth.filter(a => String(a.date) <= String(p.end));
   const advTotal = advances.reduce((s, a) => s + Number(a.amount || 0), 0);
   // หักจากเงินเดือนเต็ม (salaryDue) เสมอ — ถ้าหักจากยอดที่บันทึกจ่ายจริง (ซึ่งอาจสุทธิอยู่แล้ว) จะหักซ้ำ
-  const salaryNet = Math.max(0, salaryDue - advTotal);
+  // งวด .1 เงินเดือนยังไม่จ่าย (salaryDue=0) → หักไม่ได้ ยกไปหักงวด .2 (ดู dashboard.html)
+  const advUsed = Math.min(advTotal, salaryDue);
+  const salaryNet = salaryDue - advUsed;
+  const advDeferred = advTotal - advUsed;
   const payslipTotal = tripFee + driverOT + salaryNet;
 
   // ── Fuel summary ──
@@ -347,15 +357,21 @@ function computePay(truck, p, data) {
   const extraL  = data.extras.reduce((s,e) => s + Number(e.liters || 0), 0);
   const fuelOpen  = data.fp ? Number(data.fp.opening_liters || 0) : 0;   // น้ำมันเริ่มต้น
   const fuelBonus = data.fp ? Number(data.fp.bonus_liters || 0) : 0;
-  const required = fuelOpen + tripTarget + extraL;
-  const totalRefill = refillL + fuelBonus;
+  // ถ่ายโอนน้ำมันระหว่างคัน: ยกให้ = เหมือนใช้ไป / รับมา = เหมือนได้เติม (ดู dashboard.html)
+  const xferOut = (data.transfers || []).filter(x => x.from_plate === truck.plate);
+  const xferIn  = (data.transfers || []).filter(x => x.to_plate   === truck.plate);
+  const sumL = rows => rows.reduce((s,x) => s + Number(x.liters || 0), 0);
+  const xferOutL = sumL(xferOut), xferInL = sumL(xferIn);
+  const required = fuelOpen + tripTarget + extraL + xferOutL;
+  const totalRefill = refillL + fuelBonus + xferInL;
   const fuelCarry = required - totalRefill;   // น้ำมันยกไป (+=ค้าง, -=เกิน)
 
   return {
     tripFee, tripTarget, driverFeePaid, driverOT, driverSalary, baseSal,
-    advances, advTotal, salaryNet,
+    advances, advTotal, advUsed, advDeferred, salaryNet,
     payslipTotal, tripCount: data.trips.length,
-    fuelOpen, fuelCarry, refillL, refillB, extraL, fuelBonus
+    fuelOpen, fuelCarry, refillL, refillB, extraL, fuelBonus,
+    xferOut, xferIn, xferOutL, xferInL
   };
 }
 
@@ -364,7 +380,7 @@ function renderSummaryPage(p, summaries) {
   let grandTotal = 0, grandAdv = 0;
   const rows = summaries.map(s => {
     grandTotal += s.pay.payslipTotal;
-    grandAdv += s.pay.advTotal;
+    grandAdv += s.pay.advUsed;   /* เฉพาะที่หักออกจากยอดรอบนี้จริง — ที่ยังรอหัก (งวด .1) ไม่นับ ไม่งั้นแถวรวมไม่ชนกับคอลัมน์รวม */
     return `<tr>
       <td class="plate">${esc(s.truck.plate)}</td>
       <td>${esc(s.truck.driver_name)}</td>
@@ -372,7 +388,7 @@ function renderSummaryPage(p, summaries) {
       <td class="num">${fmtBaht(s.pay.tripFee)}</td>
       <td class="num">${s.pay.driverOT > 0 ? fmtBaht(s.pay.driverOT) : '—'}</td>
       <td class="num">${s.pay.driverSalary > 0 ? fmtBaht(s.pay.driverSalary) : '—'}</td>
-      <td class="num" style="color:${s.pay.advTotal > 0 ? '#c05621' : 'inherit'}">${s.pay.advTotal > 0 ? '−' + fmtBaht(s.pay.advTotal) : '—'}</td>
+      <td class="num" style="color:${s.pay.advUsed > 0 ? '#c05621' : '#8a7a5c'}">${s.pay.advUsed > 0 ? '−' + fmtBaht(s.pay.advUsed) : (s.pay.advDeferred > 0 ? fmtBaht(s.pay.advDeferred) + ' (รอหัก)' : '—')}</td>
       <td class="num"><strong>${fmtBaht(s.pay.payslipTotal)}</strong></td>
     </tr>`;
   }).join('');
@@ -454,6 +470,19 @@ function renderTruckPage(truck, p, data, pay) {
     <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
   </tr>`).join('') || '<tr class="row-fuel"><td class="cat">ค่าน้ำมัน</td><td colspan="8" style="color:#888;text-align:center">— ไม่มีการเติมน้ำมัน —</td></tr>';
 
+  // ถ่ายโอนน้ำมันระหว่างคัน — ให้ = ลิตรเพิ่ม (เหมือนใช้ไป) / รับ = ลิตรลด (เหมือนได้เติม)
+  const xferRows = [
+    ...pay.xferOut.map(x => ({ x, give: true })),
+    ...pay.xferIn.map(x => ({ x, give: false }))
+  ].sort((a, b) => String(a.x.date).localeCompare(String(b.x.date)))
+   .map(({ x, give }) => `<tr class="row-fuel">
+    <td class="cat">ถ่ายโอน</td>
+    <td>${fmtDate(x.date)}</td>
+    <td>🔄 ${give ? 'ให้น้ำมัน ' + esc(shortPlate(x.to_plate)) : 'รับน้ำมันจาก ' + esc(shortPlate(x.from_plate))}${x.note ? '<br><small class="muted">'+esc(x.note)+'</small>' : ''}</td>
+    <td class="num" style="color:${give ? '#b45309' : '#047857'}">${give ? '+' : '−'}${fmtLiter(x.liters)}</td>
+    <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
+  </tr>`).join('');
+
   // Other costs
   const others = data.outs.filter(o => o.category !== 'ค่าน้ำมัน' && !['ค่าเที่ยวคนขับ','ค่าล่วง','เงินเดือน',SALARY_ADVANCE_CAT].includes(o.category));
   const otherRows = others.map(o => `<tr class="row-other">
@@ -504,7 +533,7 @@ function renderTruckPage(truck, p, data, pay) {
             <th class="num">ลิตร</th><th class="num">บาท(น้ำมัน)</th>
             <th class="num">ค่าเที่ยว</th><th class="num">ค่าล่วง</th><th class="num">เงินเดือน</th><th class="num">อื่นๆ</th>
           </tr></thead>
-          <tbody>${tripRows}${extraRows}${refillRows}${otherRows}${paidRows}</tbody>
+          <tbody>${tripRows}${extraRows}${refillRows}${xferRows}${otherRows}${paidRows}</tbody>
           <tfoot>
             <tr>
               <td colspan="3">รวม ${esc(truck.driver_name)}</td>
@@ -524,9 +553,12 @@ function renderTruckPage(truck, p, data, pay) {
             <div class="lbl">ค่าเที่ยว (${pay.tripCount} เที่ยว)</div><div class="val">${fmtBaht(pay.tripFee)}</div>
             <div class="lbl">ค่าล่วง</div><div class="val">${pay.driverOT > 0 ? fmtBaht(pay.driverOT) : '—'}</div>
             <div class="lbl">เงินเดือน ${p.half === 2 ? `(${fmtBaht(pay.baseSal)}/เดือน)` : '(ครึ่งแรก — รอ)'}</div><div class="val">${pay.driverSalary > 0 ? fmtBaht(pay.driverSalary) : '—'}</div>
-            ${pay.advTotal > 0 ? `
+            ${pay.advUsed > 0 ? `
             <div class="lbl" style="color:#c05621">หักเบิกล่วงหน้า (${pay.advances.map(a => fmtDate(a.date)).join(', ')})</div>
-            <div class="val" style="color:#c05621">−${fmtBaht(pay.advTotal)}</div>` : ''}
+            <div class="val" style="color:#c05621">−${fmtBaht(pay.advUsed)}</div>` : ''}
+            ${pay.advDeferred > 0 ? `
+            <div class="lbl" style="color:#8a7a5c">เบิกล่วงหน้า ${fmtBaht(pay.advDeferred)} (${pay.advances.map(a => fmtDate(a.date)).join(', ')}) — ยังไม่หักรอบนี้ หักตอนจ่ายเงินเดือนปลายเดือน</div>
+            <div class="val" style="color:#8a7a5c">(รอหัก)</div>` : ''}
             <div class="lbl">อื่นๆ</div><div class="val">—</div>
             <div class="lbl total">💼 รวมรอบนี้</div><div class="val total">${fmtBaht(pay.payslipTotal)} บ.</div>
           </div>

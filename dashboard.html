@@ -746,6 +746,33 @@
     </div>
   </div>
 
+  <!-- ถ่ายโอนน้ำมันระหว่างคัน -->
+  <div id="xfer-modal" class="modal-overlay" style="display:none">
+    <div class="modal-box" style="width:420px;text-align:left">
+      <div class="modal-icon" style="text-align:center">🔄</div>
+      <h2 class="modal-title" style="text-align:center">ถ่ายโอนน้ำมันระหว่างคัน</h2>
+      <p class="modal-msg" style="text-align:center">ย้ายเฉพาะลิตร — ค่าน้ำมัน (บาท) ยังอยู่ที่คันที่ไปเติมปั๊ม</p>
+      <div style="display:grid;grid-template-columns:90px 1fr;gap:8px 10px;align-items:center;font-size:14px">
+        <label for="xfer-date">วันที่</label>
+        <input type="date" id="xfer-date" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:inherit;font-size:14px">
+        <label for="xfer-from">ต้นทาง</label>
+        <select id="xfer-from" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:inherit;font-size:14px"></select>
+        <label for="xfer-to">ปลายทาง</label>
+        <select id="xfer-to" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:inherit;font-size:14px"></select>
+        <label for="xfer-liters">ลิตร</label>
+        <input type="number" id="xfer-liters" min="1" step="1" placeholder="20" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:inherit;font-size:14px">
+        <label for="xfer-note">หมายเหตุ</label>
+        <input type="text" id="xfer-note" placeholder="(เว้นว่างได้)" style="padding:8px;border:1px solid #d1d5db;border-radius:6px;font-family:inherit;font-size:14px">
+      </div>
+      <div id="xfer-preview" style="margin-top:12px;padding:8px 10px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:6px;font-size:13px;color:#115e59"></div>
+      <div id="xfer-error" class="modal-error" style="display:none"></div>
+      <div class="modal-actions">
+        <button class="btn-cancel" type="button" onclick="closeTransferDialog()">ยกเลิก</button>
+        <button class="btn-confirm" type="button" style="background:#0f766e" onclick="submitTransferDialog()">💾 บันทึก</button>
+      </div>
+    </div>
+  </div>
+
   <div class="footer">
     Live data from Supabase  •  ANTS·THIRA Logistics
   </div>
@@ -1021,6 +1048,9 @@ const BILL2_EXCEPTIONS = new Set([
   'KNT(JANG2)021/2026',
   'KNT(JANG2)024/2026',
   'KNT(JANG2)025/2026',
+  'KNT(JANG2)026/2026',
+  'KNT(JANG2)028/2026',
+  'KNT(JANG2)030/2026',
 ]);
 
 // OGM วงเล็บไหนที่อยู่บิล 1 — ระบุเป็นตัวๆ ไม่ใช่ startsWith('OGM(A') กว้างๆ
@@ -1160,14 +1190,18 @@ async function fetchTruckPeriod(plate, start, end, year, month, half) {
   lookback.setDate(lookback.getDate() - 90);
   const carryStart = lookback.toISOString().slice(0, 10);
 
-  const [trips, outs, incs, fp, extras, carryRes] = await Promise.all([
+  const [trips, outs, incs, fp, extras, carryRes, xfers] = await Promise.all([
     sba.from('containers').select('*').eq('truck_plate', plate).gte('date_in', start).lte('date_in', end).order('date_in'),
     ths.from('outcomes').select('*').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date'),
     ths.from('incomes').select('*').eq('truck_plate', plate).gte('date', start).lte('date', end),
     ths.from('fuel_periods').select('*').eq('truck_plate', plate).eq('year', year).eq('month', month).eq('half', half).maybeSingle(),
     ths.from('extra_trips').select('*').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date'),
     // Trips ก่อนหน้า period นี้ — 90 วันย้อนหลัง — จะ filter เอาเฉพาะที่ยังไม่จ่าย
-    sba.from('containers').select('*').eq('truck_plate', plate).gte('date_in', carryStart).lt('date_in', start).order('date_in')
+    sba.from('containers').select('*').eq('truck_plate', plate).gte('date_in', carryStart).lt('date_in', start).order('date_in'),
+    // ถ่ายโอนน้ำมันระหว่างคัน — คันนี้เป็นได้ทั้งต้นทางและปลายทาง จึงดึงด้วย or()
+    ths.from('fuel_transfers').select('*').is('deleted_at', null)
+       .or(`from_plate.eq.${plate},to_plate.eq.${plate}`)
+       .gte('date', start).lte('date', end).order('date')
   ]);
   if (trips.error) throw trips.error;
   if (outs.error)  throw outs.error;
@@ -1175,6 +1209,9 @@ async function fetchTruckPeriod(plate, start, end, year, month, half) {
   if (fp.error)    throw fp.error;
   if (extras.error) throw extras.error;
   if (carryRes.error) throw carryRes.error;
+  // ตารางยังไม่ถูกสร้าง → ถือว่าไม่มีการถ่ายโอน ไม่ต้องพังทั้งหน้า
+  const transfers = xfers.error ? [] : (xfers.data || []);
+  if (xfers.error) console.warn('fuel_transfers:', xfers.error.message);
 
   // หา paid status จาก ANTS Supabase (optional — ถ้ามี key)
   // รวม container_no ของทั้ง current + carry → query ครั้งเดียว
@@ -1219,9 +1256,24 @@ async function fetchTruckPeriod(plate, start, end, year, month, half) {
 
   return {
     trips: trips.data, outs: outs.data, incs: incs.data, fp: fp.data,
-    billStatusByCnt, extras: extras.data, carryUnpaid,
+    billStatusByCnt, extras: extras.data, carryUnpaid, transfers,
     advances: advRes.error ? [] : (advRes.data || [])
   };
+}
+
+// ─── ถ่ายโอนน้ำมันระหว่างคัน ────────────────────────────────
+// น้ำมันที่ยกให้คันอื่น = เหมือนใช้ไปเอง (ต้องเติมคืน)
+// น้ำมันที่รับมา       = เหมือนได้เติม (หนี้ลด)
+// รวมทั้งฝูงเป็นศูนย์เสมอ — ไม่สร้างและไม่ทำลายน้ำมัน
+// เงินไม่ขยับ: ค่าน้ำมันยังอยู่ที่คันที่ไปเติมปั๊ม (คุณ RCN 21 ธ.ค.69)
+const shortPlate = p => String(p || '').split('-').pop();   // 72-2953 → 2953 (คุณ RCN เรียกแบบนี้)
+const XFER_WHO = 'RCN';   // แดชบอร์ด THIRA ล็อกอินบัญชีเดียว แยกคนไม่ได้
+function splitTransfers(transfers, plate) {
+  const list = transfers || [];
+  const out = list.filter(x => x.from_plate === plate);
+  const inn = list.filter(x => x.to_plate === plate);
+  const sum = rows => rows.reduce((s, x) => s + Number(x.liters || 0), 0);
+  return { out, inn, outL: sum(out), inL: sum(inn) };
 }
 
 // ─── Render ───────────────────────────────────────────────
@@ -1249,6 +1301,9 @@ function renderTabs() {
       <a class="tab tab-monthly" href="service.html" style="background:#f0f9ff">
         🔧 <span class="plate">เช็คระยะ</span>
       </a>
+      <a class="tab tab-monthly" href="fuel_transfers.html" style="background:#f0fdfa">
+        🔄 <span class="plate">ถ่ายโอนน้ำมัน</span>
+      </a>
       <a class="tab tab-monthly" href="analytics.html" style="background:#eef2ff">
         📊 <span class="plate">Analytics (EN)</span>
       </a>
@@ -1273,10 +1328,11 @@ function renderTabs() {
   tabs.innerHTML = sectionRow + truckRow;
 }
 
-function computeTruckSummary(truck, trips, outs, incs, fp, billStatusByCnt, extras, carryUnpaid) {
+function computeTruckSummary(truck, trips, outs, incs, fp, billStatusByCnt, extras, carryUnpaid, transfers) {
   const fuelCol = truck.fuel_route === 1 ? 'fuel_liters_route_1' : 'fuel_liters_route_2';
   extras = extras || [];
   carryUnpaid = carryUnpaid || [];
+  const xf = splitTransfers(transfers, truck.plate);
   let tripTarget = 0, tripFee = 0;
   let bill1 = 0, bill2 = 0, bill1Paid = 0, bill2Paid = 0;
   let bill1Cnt = 0, bill2Cnt = 0, bill1PaidCnt = 0, bill2PaidCnt = 0;
@@ -1320,8 +1376,8 @@ function computeTruckSummary(truck, trips, outs, incs, fp, billStatusByCnt, extr
   // คำนวณยอดที่ต้องยกไปรอบหน้า (ค้าง — positive = หนี้, negative = credit)
   const carryIn = fp ? Number(fp.opening_liters || 0) : 0;
   const bonus = fp ? Number(fp.bonus_liters || 0) : 0;
-  const required = carryIn + tripTarget + extraL;
-  const totalRefill = refillL + bonus;
+  const required = carryIn + tripTarget + extraL + xf.outL;   // ยกให้คันอื่น = ต้องเติมคืน
+  const totalRefill = refillL + bonus + xf.inL;               // รับมาจากคันอื่น = เหมือนเติม
   const carryOut = required - totalRefill;  // positive = ค้าง, negative = credit
   return {
     trips: trips.length,
@@ -1339,6 +1395,7 @@ function computeTruckSummary(truck, trips, outs, incs, fp, billStatusByCnt, extr
     grandTotalPending: (bill1 - bill1Paid) + (bill2 - bill2Paid) + carryBillTotal,
     tripFee, tripTarget, extraL, refillL, refillB, fuelVar,
     carryIn, carryOut,
+    xferOutL: xf.outL, xferInL: xf.inL, xferOut: xf.out, xferIn: xf.inn,
     reviewed: fp ? !!fp.reviewed : false,
   };
 }
@@ -1347,7 +1404,7 @@ function renderOverview(p, allData) {
   // Compute summaries
   const rows = allData.map(d => ({
     truck: d.truck,
-    sum: computeTruckSummary(d.truck, d.trips, d.outs, d.incs, d.fp, d.billStatusByCnt || {}, d.extras || [], d.carryUnpaid || [])
+    sum: computeTruckSummary(d.truck, d.trips, d.outs, d.incs, d.fp, d.billStatusByCnt || {}, d.extras || [], d.carryUnpaid || [], d.transfers || [])
   }));
   // Totals
   const total = rows.reduce((acc, r) => {
@@ -1595,7 +1652,7 @@ function renderOverview(p, allData) {
   `;
 }
 
-function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, carryUnpaid, advances) {
+function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, carryUnpaid, advances, transfers) {
   const fuelCol = truck.fuel_route === 1 ? 'fuel_liters_route_1' : 'fuel_liters_route_2';
   billStatusByCnt = billStatusByCnt || {};
   extras = extras || [];
@@ -1738,10 +1795,21 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
 
   // เบิกล่วงหน้าทั้งเดือน — ต้องดูทั้งเดือน ไม่ใช่แค่ในรอบ
   // เพราะเบิกครึ่งเดือนแรก (X.1) ต้องไปหักตอนจ่ายเงินเดือนสิ้นเดือน (X.2)
-  const advTotal = (advances || []).reduce((s, a) => s + Number(a.amount || 0), 0);
-  const advRemaining = Math.max(0, baseSal - advTotal);       // เบิกได้อีกเท่าไหร่เดือนนี้
+  const advMonth = (advances || []);                           // ทั้งเดือน — ใช้คิดโควตา
+  const advMonthTotal = advMonth.reduce((s, a) => s + Number(a.amount || 0), 0);
+  // ⚠️ ใบของงวด .1 ต้องเห็นเฉพาะที่ "เบิกไปแล้ว ณ วันสิ้นรอบ" — ที่เบิกวันที่ 16+ เป็นของงวด .2
+  //    ยังไม่เกิดขึ้นในรอบนี้ ไม่ควรโผล่ในใบงวด .1 (RCN 16 ธ.ค.69: ย้ายรายการไป 12.2 แล้วแต่ 12.1 ยังโชว์)
+  //    งวด .2 p.end = สิ้นเดือน → ได้ครบทั้งเดือนเหมือนเดิม หักไม่ขาด
+  const advList = advMonth.filter(a => String(a.date) <= String(p.end));
+  const advTotal = advList.reduce((s, a) => s + Number(a.amount || 0), 0);
+  const advRemaining = Math.max(0, baseSal - advMonthTotal);   // เบิกได้อีกเท่าไหร่เดือนนี้ (นับทั้งเดือน)
   // หักจากเงินเดือนเต็ม (salaryDue) เสมอ — ถ้าไปหักจาก driverSalLogged ซึ่งอาจเป็นยอดสุทธิที่โอนจริงไปแล้ว จะหักซ้ำ
-  const salaryNet = Math.max(0, salaryDue - advTotal);         // เงินเดือนที่ยังต้องโอน
+  const advUsed = Math.min(advTotal, salaryDue);               // ส่วนที่หักออกจากยอดรอบนี้ได้จริง
+  const salaryNet = salaryDue - advUsed;                       // เงินเดือนที่ยังต้องโอน
+  // ⚠️ งวดครึ่งแรก (.1) เงินเดือนยังไม่จ่าย (salaryDue=0) → หักไม่ได้ ต้องยกไปหักตอนจ่ายเงินเดือนงวด .2
+  //    เดิมโชว์บรรทัด "หักเบิกล่วงหน้า −X" ในงวด .1 ทั้งที่ยอดรวมไม่ลด ดูเหมือนบวกเลขผิด (RCN 12 ธ.ค.69)
+  //    เงินไม่เคยหาย — advTotal เป็นยอดทั้งเดือน งวด .2 หักครบอยู่แล้ว ห้ามหักซ้ำที่นี่
+  const advDeferred = advTotal - advUsed;
 
   const totalCost = refillB + otherTotal + driverFeePaid + driverOT + driverSalLogged + advInPeriod;
   const profit = incomeNet - totalCost;
@@ -1782,17 +1850,18 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
           const TANK_CAP = 600;
           const carryIn = fp ? Number(fp.opening_liters || 0) : null;    // หนี้รอบก่อน
           const bonus = fp ? Number(fp.bonus_liters || 0) : 0;
-          // รวมใช้รอบนี้ = เที่ยวหลัก + เที่ยวพิเศษ
-          const usedThisPeriod = tripTarget + extraLiters;
+          const xf = splitTransfers(transfers, truck.plate);
+          // รวมใช้รอบนี้ = เที่ยวหลัก + เที่ยวพิเศษ + น้ำมันที่ยกให้คันอื่น
+          const usedThisPeriod = tripTarget + extraLiters + xf.outL;
           const required = carryIn != null ? carryIn + usedThisPeriod : null;
-          const totalRefill = refillL + bonus;
+          const totalRefill = refillL + bonus + xf.inL;
           // diff = (เติมจริง + พิเศษ) - ต้องเติม
           //   ลบ = ค้าง (ยังเติมไม่ครบ)
           //   บวก = เกิน (เติมเกิน — warning)
           const diff = required != null ? totalRefill - required : null;
           // ระดับน้ำมันในถัง (สมมุติเติมก่อนแล้ววิ่ง)
           const startLevel = carryIn != null ? Math.max(0, TANK_CAP - carryIn) : null;
-          const tankLevel = startLevel != null ? Math.max(0, Math.min(TANK_CAP, startLevel + refillL + bonus - usedThisPeriod)) : null;
+          const tankLevel = startLevel != null ? Math.max(0, Math.min(TANK_CAP, startLevel + totalRefill - usedThisPeriod)) : null;
           const reviewed = fp && fp.reviewed;
           const fillPct = tankLevel != null ? Math.round(tankLevel / TANK_CAP * 100) : 0;
           return `
@@ -1841,6 +1910,11 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
                   <span class="lbl">+ เที่ยวพิเศษ (${extras.length} งาน)</span>
                   <span class="val">${fmtLiter(extraLiters)} ล.</span>
                 </div>` : ''}
+              ${xf.out.map(x => `
+                <div class="fuel-stat-row" style="color:#b45309">
+                  <span class="lbl">🔄 ให้น้ำมัน ${esc(shortPlate(x.to_plate))} <small style="color:#999">${fmtThaiDate(x.date)}${x.note ? ' · ' + esc(x.note) : ''}</small></span>
+                  <span class="val">+${fmtLiter(x.liters)} ล.</span>
+                </div>`).join('')}
               <div class="fuel-stat-row total">
                 <span class="lbl">🎯 ที่คนขับต้องเติม</span>
                 <span class="val">${required != null ? fmtLiter(required) + ' ล.' : '—'}</span>
@@ -1853,6 +1927,11 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
                 <span class="lbl">− พิเศษคนขับ</span>
                 <span class="val">${bonus > 0 ? '−' + fmtLiter(bonus) + ' ล.' : '<span class="placeholder">—</span>'}</span>
               </div>
+              ${xf.inn.map(x => `
+                <div class="fuel-stat-row" style="color:#047857">
+                  <span class="lbl">🔄 รับน้ำมันจาก ${esc(shortPlate(x.from_plate))} <small style="color:#999">${fmtThaiDate(x.date)}${x.note ? ' · ' + esc(x.note) : ''}</small></span>
+                  <span class="val">−${fmtLiter(x.liters)} ล.</span>
+                </div>`).join('')}
               ${diff != null ? `
                 <div class="fuel-result ${diff < 0 ? 'pending' : (diff > 0 ? 'over' : 'ok')}">
                   ${diff < 0
@@ -1870,7 +1949,11 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
                   </button>
                 </div>
               ` : ''}
-              <div style="margin-top:8px;text-align:right">
+              <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center">
+                <button onclick="openTransferDialog('${truck.plate}')"
+                  style="padding:5px 12px;background:#0f766e;color:white;border:0;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">
+                  🔄 ถ่ายโอนน้ำมัน
+                </button>
                 ${reviewed
                   ? `<span class="badge" style="background:#d1fae5;color:#065f46;">✓ ยินยันแล้ว ${fp.reviewed_by ? '('+esc(fp.reviewed_by)+')' : ''}</span>`
                   : `<span class="badge badge-pending">⏳ ยังไม่ยินยัน</span>`}
@@ -2004,15 +2087,19 @@ function renderReport(truck, p, trips, outs, incs, fp, billStatusByCnt, extras, 
         <div class="lbl">ค่าเที่ยว (จาก ${trips.length} เที่ยว × PRICE)</div><div class="val">${fmtBaht(tripFee)}</div>
         <div class="lbl">ค่าล่วง</div><div class="val">${driverOT > 0 ? fmtBaht(driverOT) : '—'}</div>
         <div class="lbl">เงินเดือน ${p.half === 2 ? `base (${fmtBaht(baseSal)} ต่อเดือน — จ่ายครึ่งหลัง)` : '(ครึ่งแรก — รอจ่ายครึ่งหลัง)'}</div><div class="val">${driverSalary > 0 ? fmtBaht(driverSalary) : '—'}</div>
-        ${advTotal > 0 ? `
-        <div class="lbl" style="color:#c05621">หักเบิกล่วงหน้า (${(advances || []).map(a => fmtThaiDate(a.date)).join(', ')})</div>
-        <div class="val" style="color:#c05621">−${fmtBaht(advTotal)}</div>` : ''}
+        ${advUsed > 0 ? `
+        <div class="lbl" style="color:#c05621">หักเบิกล่วงหน้า (${advList.map(a => fmtThaiDate(a.date)).join(', ')})</div>
+        <div class="val" style="color:#c05621">−${fmtBaht(advUsed)}</div>` : ''}
+        ${advDeferred > 0 ? `
+        <div class="lbl" style="color:#8a7a5c">เบิกล่วงหน้าไปแล้ว ${fmtBaht(advDeferred)} (${advList.map(a => fmtThaiDate(a.date)).join(', ')})<br>
+          <span style="font-size:11.5px">↳ ยังไม่หักรอบนี้ — ไปหักตอนจ่ายเงินเดือนปลายเดือน ${THAI_MONTHS[p.month]}</span></div>
+        <div class="val" style="color:#8a7a5c">(รอหัก)</div>` : ''}
         <div class="lbl">อื่นๆ ที่จ่ายคนขับ</div><div class="val">—</div>
         <div class="lbl total">💼 รวมรอบนี้</div><div class="val total">${fmtBaht(payslipTotal)} บ.</div>
       </div>
       <div class="adv-quota" style="margin-top:10px;font-size:12.5px;color:${advRemaining === 0 ? '#c05621' : '#52514e'}">
         โควตาเบิกล่วงหน้าเดือน ${THAI_MONTHS[p.month]}:
-        เบิกไปแล้ว <b>${fmtBaht(advTotal)}</b> จาก ${fmtBaht(baseSal)}
+        เบิกไปแล้ว <b>${fmtBaht(advMonthTotal)}</b> จาก ${fmtBaht(baseSal)}
         ${advRemaining === 0 ? '· <b>เบิกครบแล้ว เบิกเพิ่มไม่ได้</b>' : `· เบิกได้อีก <b>${fmtBaht(advRemaining)}</b>`}
       </div>
       ${matchMsg}
@@ -2068,7 +2155,7 @@ async function reload() {
       if (!truck) throw new Error(`ไม่พบรถ ${currentPlate}`);
       setStatus(`โหลดข้อมูล ${currentPlate} รอบ ${currentPeriod}...`);
       const data = await fetchTruckPeriod(currentPlate, p.start, p.end, p.year, p.month, p.half);
-      document.getElementById('report').innerHTML = renderReport(truck, p, data.trips, data.outs, data.incs, data.fp, data.billStatusByCnt, data.extras, data.carryUnpaid, data.advances);
+      document.getElementById('report').innerHTML = renderReport(truck, p, data.trips, data.outs, data.incs, data.fp, data.billStatusByCnt, data.extras, data.carryUnpaid, data.advances, data.transfers);
     }
     setStatus(null);
   } catch (e) {
@@ -2262,19 +2349,24 @@ function renderMonthly(year, data) {
 
 async function fetchInputPage(plate, p) {
   // โหลด recent entries + trips + fuel_periods ของรถที่เลือกในรอบนี้
-  const [outs, incs, extras, trips, fp] = await Promise.all([
+  const [outs, incs, extras, trips, fp, xfers] = await Promise.all([
     ths.from('outcomes').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end).order('date', {ascending:false}).limit(50),
     ths.from('incomes').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end).order('date', {ascending:false}).limit(50),
     ths.from('extra_trips').select('*').eq('truck_plate', plate).gte('date', p.start).lte('date', p.end).order('date', {ascending:false}).limit(50),
     sba.from('containers').select('*').eq('truck_plate', plate).gte('date_in', p.start).lte('date_in', p.end),
-    ths.from('fuel_periods').select('*').eq('truck_plate', plate).eq('year', p.year).eq('month', p.month).eq('half', p.half).maybeSingle()
+    ths.from('fuel_periods').select('*').eq('truck_plate', plate).eq('year', p.year).eq('month', p.month).eq('half', p.half).maybeSingle(),
+    // ถ่ายโอนน้ำมันของทั้งฝูงในรอบนี้ — แท็บนี้โชว์รวมทุกคัน ไม่ใช่แค่คันที่เลือก
+    ths.from('fuel_transfers').select('*').is('deleted_at', null)
+       .gte('date', p.start).lte('date', p.end).order('date', {ascending:false})
   ]);
   if (outs.error) throw outs.error;
   if (incs.error) throw incs.error;
   if (extras.error) throw extras.error;
   if (trips.error) throw trips.error;
   if (fp.error) throw fp.error;
-  return { outs: outs.data, incs: incs.data, extras: extras.data, trips: trips.data, fp: fp.data };
+  if (xfers.error) console.warn('fuel_transfers:', xfers.error.message);
+  return { outs: outs.data, incs: incs.data, extras: extras.data, trips: trips.data, fp: fp.data,
+           transfers: xfers.error ? [] : (xfers.data || []) };
 }
 
 function renderInput(p, plate, data) {
@@ -2293,8 +2385,9 @@ function renderInput(p, plate, data) {
   const extraL = (data.extras || []).reduce((s, e) => s + Number(e.liters || 0), 0);
   const refillL = data.outs.filter(o => o.category === 'ค่าน้ำมัน').reduce((s, o) => s + Number(o.liters || 0), 0);
   const carryIn = data.fp ? Number(data.fp.opening_liters || 0) : null;
-  const required = carryIn != null ? carryIn + tripTarget + extraL : tripTarget + extraL;
-  const recommendRefill = Math.max(0, required - refillL);  // ที่ยังควรเติม
+  const xf = splitTransfers(data.transfers, plate);
+  const required = (carryIn != null ? carryIn : 0) + tripTarget + extraL + xf.outL;
+  const recommendRefill = Math.max(0, required - refillL - xf.inL);  // ที่ยังควรเติม
 
   const recentOuts = data.outs.map(o => `<tr>
     <td>${fmtThaiDate(o.date)}</td>
@@ -2350,7 +2443,7 @@ function renderInput(p, plate, data) {
         <div class="fuel-hint" style="margin-bottom:8px;padding:8px 12px;background:${recommendRefill > 0 ? '#fef3c7' : '#d1fae5'};border-left:4px solid ${recommendRefill > 0 ? '#f59e0b' : '#10b981'};border-radius:6px;font-size:14px;">
           💡 <strong>${plate} น้ำมันที่ควรเติมรอบนี้ = ${fmtLiter(recommendRefill)} ล.</strong>
           <small style="color:#666;margin-left:8px">
-            (ค้าง ${carryIn != null ? fmtLiter(carryIn) : '—'} + เป้า ${fmtLiter(tripTarget + extraL)} − เติมแล้ว ${fmtLiter(refillL)})
+            (ค้าง ${carryIn != null ? fmtLiter(carryIn) : '—'} + เป้า ${fmtLiter(tripTarget + extraL)}${xf.outL ? ' + ให้คันอื่น ' + fmtLiter(xf.outL) : ''} − เติมแล้ว ${fmtLiter(refillL)}${xf.inL ? ' − รับมา ' + fmtLiter(xf.inL) : ''})
           </small>
         </div>
         <table class="input-table">
@@ -2413,6 +2506,30 @@ function renderInput(p, plate, data) {
         <table style="width:100%;font-size:12px;background:transparent;box-shadow:none">
           <thead><tr style="background:#f3f4f6;color:#555"><th style="padding:4px 6px;text-align:left">วันที่</th><th class="num" style="padding:4px 6px">gross</th><th class="num" style="padding:4px 6px">net</th><th style="padding:4px 6px">note</th><th></th></tr></thead>
           <tbody>${recentIncs}</tbody>
+        </table>`}
+      </div>
+      <div class="panel" style="grid-column:1 / -1">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <h3 style="font-size:14px;color:#555;margin:0">🔄 ถ่ายโอนน้ำมันระหว่างคัน — ทั้งฝูงในรอบนี้ (${(data.transfers || []).length})
+            <a href="fuel_transfers.html" style="font-size:11px;font-weight:400;color:#0f766e;margin-left:8px">📜 ดูประวัติทั้งหมด →</a>
+          </h3>
+          <button onclick="openTransferDialog('${plate}')"
+            style="padding:5px 12px;background:#0f766e;color:white;border:0;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600">
+            + เพิ่มการถ่ายโอน
+          </button>
+        </div>
+        ${(data.transfers || []).length === 0 ? '<div style="color:#888;font-style:italic">— ไม่มี —</div>' : `
+        <table style="width:100%;font-size:12px;background:transparent;box-shadow:none">
+          <thead><tr style="background:#f3f4f6;color:#555"><th style="padding:4px 6px;text-align:left;width:90px">วันที่</th><th style="padding:4px 6px;text-align:left">รายการ</th><th style="padding:4px 6px">note</th><th></th></tr></thead>
+          <tbody>${(data.transfers || []).map(x => `<tr${x.from_plate === plate || x.to_plate === plate ? ' style="background:#f0fdfa"' : ''}>
+            <td>${fmtThaiDate(x.date)}</td>
+            <td style="white-space:nowrap" title="${esc(x.from_plate)} → ${esc(x.to_plate)}">
+              <strong style="color:#b45309;font-size:14px">${esc(shortPlate(x.from_plate))}</strong><span style="color:#0f766e;margin:0 6px;letter-spacing:-1px">──▶</span><strong style="color:#047857;font-size:14px">${esc(shortPlate(x.to_plate))}</strong>
+              <strong class="num" style="margin-left:12px;color:#1e3a5f">${fmtLiter(x.liters)} ลิตร</strong>
+            </td>
+            <td><small>${esc(x.note || '')}</small></td>
+            <td><button class="del-btn" onclick="deleteFuelTransfer(${x.id})">×</button></td>
+          </tr>`).join('')}</tbody>
         </table>`}
       </div>
       <div class="panel" style="grid-column:1 / -1">
@@ -2818,7 +2935,7 @@ async function closeFleetPeriod(year, month, half) {
   const p = parsePeriod(`${month}.${half}/${year}`);
   const allData = await fetchAllTrucksPeriod(p);
   const trucks = allData.map(d => {
-    const sum = computeTruckSummary(d.truck, d.trips, d.outs, d.incs, d.fp, d.billStatusByCnt || {}, d.extras || [], d.carryUnpaid || []);
+    const sum = computeTruckSummary(d.truck, d.trips, d.outs, d.incs, d.fp, d.billStatusByCnt || {}, d.extras || [], d.carryUnpaid || [], d.transfers || []);
     return { plate: d.truck.plate, driver: d.truck.driver_name, carryOut: sum.carryOut, reviewed: sum.reviewed };
   });
   setStatus(null);
@@ -2891,6 +3008,117 @@ async function closePeriod(plate, year, month, half, carryOut) {
     setError('ปิดรอบไม่สำเร็จ: ' + e.message);
   }
 }
+
+// ─── ถ่ายโอนน้ำมันระหว่างคัน ────────────────────────────────
+// ลิตรอย่างเดียว — เงินค่าน้ำมันไม่ขยับ ยังอยู่ที่คันที่ไปเติมปั๊ม
+async function saveFuelTransfer({ date, from_plate, to_plate, liters, note }) {
+  if (!date) throw new Error('ยังไม่ได้ใส่วันที่');
+  if (!from_plate || !to_plate) throw new Error('ยังไม่ได้เลือกรถต้นทาง/ปลายทาง');
+  if (from_plate === to_plate) throw new Error('ต้นทางกับปลายทางเป็นคันเดียวกันไม่ได้');
+  const L = Number(liters);
+  if (!(L > 0)) throw new Error('จำนวนลิตรต้องมากกว่า 0');
+  // รอบที่ปิดไปแล้วยกยอดเข้ารอบถัดไปเรียบร้อย — ใส่ย้อนเข้าไปตัวเลขจะไม่ไหลต่อ
+  const p = periodOfDate(date);
+  if (p) {
+    const chk = await ths.from('fuel_periods').select('reviewed')
+      .in('truck_plate', [from_plate, to_plate])
+      .eq('year', p.year).eq('month', p.month).eq('half', p.half);
+    if (!chk.error && (chk.data || []).some(r => r.reviewed)) {
+      if (!confirm(`⚠️ รอบ ${p.month}.${p.half}/${p.year} ปิดไปแล้ว\n\n`
+        + `ยอดยกไปรอบหน้าถูกเขียนไว้ก่อนมีรายการนี้ ถ้าบันทึกต่อ ต้องกด "ปิดรอบ + ยกยอด" ใหม่ทั้งสองคัน\n\nยืนยันบันทึก?`)) {
+        throw new Error('ยกเลิก');
+      }
+    }
+  }
+  const r = await ths.from('fuel_transfers').insert({
+    date, from_plate, to_plate, liters: L, note: (note || '').trim() || null, created_by: XFER_WHO
+  });
+  if (r.error) throw r.error;
+}
+
+// หา รอบ (ครึ่งเดือน) จากวันที่ — ใช้เช็คว่ารอบนั้นปิดไปหรือยัง
+function periodOfDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  if (!m) return null;
+  return { year: +m[1], month: +m[2], half: +m[3] < 16 ? 1 : 2 };
+}
+
+function openTransferDialog(fromPlate) {
+  const plates = (cache.trucks || []).filter(t => t.plate !== 'XX-XXXX');
+  const opts = sel => plates.map(t =>
+    `<option value="${esc(t.plate)}">${esc(t.plate)} — ${esc(t.driver_name)}</option>`).join('');
+  const fromEl = document.getElementById('xfer-from');
+  const toEl   = document.getElementById('xfer-to');
+  fromEl.innerHTML = opts();
+  toEl.innerHTML   = opts();
+  fromEl.value = fromPlate || plates[0].plate;
+  const other = plates.find(t => t.plate !== fromEl.value);
+  toEl.value = other ? other.plate : '';
+  // default = วันนี้ถ้าอยู่ในรอบที่เปิดดูอยู่ ไม่งั้นเป็นวันแรก/วันสุดท้ายของรอบนั้น
+  let dflt = todayISO();
+  try { dflt = defaultPeriodDate(parsePeriod(document.getElementById('period-input').value)); } catch (e) {}
+  document.getElementById('xfer-date').value = dflt;
+  document.getElementById('xfer-liters').value = '';
+  document.getElementById('xfer-note').value = '';
+  document.getElementById('xfer-error').style.display = 'none';
+  ['xfer-from','xfer-to','xfer-liters'].forEach(id =>
+    document.getElementById(id).oninput = updateTransferPreview);
+  updateTransferPreview();
+  document.getElementById('xfer-modal').style.display = 'flex';
+  document.getElementById('xfer-liters').focus();
+}
+window.openTransferDialog = openTransferDialog;
+
+function updateTransferPreview() {
+  const f = document.getElementById('xfer-from').value;
+  const t = document.getElementById('xfer-to').value;
+  const L = Number(document.getElementById('xfer-liters').value) || 0;
+  const box = document.getElementById('xfer-preview');
+  if (!L || f === t) { box.textContent = 'กรอกให้ครบเพื่อดูตัวอย่าง'; return; }
+  box.innerHTML = `ในรีพอร์ต <strong>${esc(f)}</strong> จะขึ้น “ให้น้ำมัน ${esc(t)} ${L} ล.” (ถังลด / ต้องเติมคืนเพิ่ม)<br>`
+    + `ในรีพอร์ต <strong>${esc(t)}</strong> จะขึ้น “รับน้ำมันจาก ${esc(f)} ${L} ล.” (ถังเพิ่ม / หนี้ลด)`;
+}
+
+function closeTransferDialog() {
+  document.getElementById('xfer-modal').style.display = 'none';
+}
+window.closeTransferDialog = closeTransferDialog;
+
+async function submitTransferDialog() {
+  const err = document.getElementById('xfer-error');
+  const show = m => { err.textContent = '❌ ' + m; err.style.display = ''; };
+  try {
+    await saveFuelTransfer({
+      date: document.getElementById('xfer-date').value,
+      from_plate: document.getElementById('xfer-from').value,
+      to_plate: document.getElementById('xfer-to').value,
+      liters: document.getElementById('xfer-liters').value,
+      note: document.getElementById('xfer-note').value
+    });
+    closeTransferDialog();
+    reload();
+  } catch (e) {
+    if (e.message === 'ยกเลิก') return;
+    show(e.message);
+  }
+}
+window.submitTransferDialog = submitTransferDialog;
+
+// soft delete — แถวไม่หายจริง ขีดฆ่าไว้ในหน้าประวัติว่าใครลบเมื่อไหร่
+async function deleteFuelTransfer(id) {
+  if (!confirm('ลบรายการถ่ายโอนน้ำมันนี้?\n\n(ยังเก็บไว้ในหน้าประวัติ — ดูย้อนหลังได้)')) return;
+  if (!(await requireDeleteCode())) return;
+  try {
+    const r = await ths.from('fuel_transfers')
+      .update({ deleted_at: new Date().toISOString(), deleted_by: XFER_WHO })
+      .eq('id', id);
+    if (r.error) throw r.error;
+    reload();
+  } catch (e) {
+    setError('ลบไม่สำเร็จ: ' + e.message);
+  }
+}
+window.deleteFuelTransfer = deleteFuelTransfer;
 
 async function deleteIncome(id) {
   if (!confirm('ลบรายรับนี้?')) return;

@@ -243,17 +243,30 @@ async function loadTrucks() {
   return trucksCache;
 }
 
+// 🚨 PostgREST ส่งกลับมากสุด 1000 แถวต่อคำขอ — ตัดเงียบ ไม่มี error ไม่มีสัญญาณอะไรเลย
+// (เคสจริง 30 ธ.ค.69: outcomes ปี 2026 มี 1,049 แถว หาย 49 แถวท้าย = รายจ่ายครึ่งหลัง ธ.ค.
+//  ทำให้ตารางรวมโชว์กำไร ธ.ค. บวมไป 505,332 บาท ทั้งที่หน้าดีเทลรายคันถูก เพราะคันเดียวไม่ชนเพดาน)
+// ต้องวน .range() ทุกครั้งที่ดึงหลายคัน/ทั้งปี · order ต้องเสถียร ไม่งั้นหน้าถัดไปซ้ำ/ข้ามแถว
+const PAGE = 1000;
+async function fetchAll(makeQuery) {
+  const out = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await makeQuery().range(from, from + PAGE - 1);
+    if (error) throw error;
+    out.push(...data);
+    if (data.length < PAGE) return out;
+  }
+}
+
 async function fetchMonthlyData(year) {
   const start = `${year}-01-01`;
   const end = `${year}-12-31`;
   const [outs, incs] = await Promise.all([
     // ดึง category + note ด้วย เพื่อ track annual fees (ประกัน / สุวิทย์ / GPS)
-    ths.from('outcomes').select('truck_plate,date,amount,category,note').gte('date', start).lte('date', end),
-    ths.from('incomes').select('truck_plate,date,amount_net').gte('date', start).lte('date', end)
+    fetchAll(() => ths.from('outcomes').select('truck_plate,date,amount,category,note').gte('date', start).lte('date', end).order('id')),
+    fetchAll(() => ths.from('incomes').select('truck_plate,date,amount_net').gte('date', start).lte('date', end).order('id'))
   ]);
-  if (outs.error) throw outs.error;
-  if (incs.error) throw incs.error;
-  return { outs: outs.data, incs: incs.data };
+  return { outs, incs };
 }
 
 // ─── Annual fee tracking ─────────────────────────────────────────
@@ -600,14 +613,13 @@ async function openTruckDetail(plate, year) {
     if (!truck) return;
     const start = `${year}-01-01`, end = `${year}-12-31`;
     setStatus(`กำลังโหลด ${plate}...`);
+    // คันเดียวต่อปีตอนนี้ ~175 แถว ยังไม่ชนเพดาน 1000 แต่วน range ไว้เหมือนกัน กันพังเงียบวันข้างหน้า
     const [outs, incs] = await Promise.all([
-      ths.from('outcomes').select('date,category,liters,amount,note').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date'),
-      ths.from('incomes').select('date,amount_gross,amount_net,bill_type,note').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date')
+      fetchAll(() => ths.from('outcomes').select('date,category,liters,amount,note').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date').order('id')),
+      fetchAll(() => ths.from('incomes').select('date,amount_gross,amount_net,bill_type,note').eq('truck_plate', plate).gte('date', start).lte('date', end).order('date').order('id'))
     ]);
-    if (outs.error) throw outs.error;
-    if (incs.error) throw incs.error;
     setStatus(null);
-    renderTruckDetailModal(truck, year, outs.data, incs.data);
+    renderTruckDetailModal(truck, year, outs, incs);
   } catch (e) {
     setStatus(null);
     setError(e.message);

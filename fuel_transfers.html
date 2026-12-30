@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ประวัติถ่ายโอนน้ำมัน — THIRA</title>
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="icon" type="image/png" href="icon-192.png">
+<script src="auth.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: 'Sarabun', sans-serif; margin: 0; padding: 16px; background: #f0f2f5; color: #222; }
+  .wrap { max-width: 1200px; margin: 0 auto; }
+  h1, h2, h3 { margin: 0; }
+  .num { font-family: 'Inter', sans-serif; font-variant-numeric: tabular-nums; }
+
+  .toolbar { background: white; padding: 14px 18px; border-radius: 12px; margin-bottom: 14px;
+    display: flex; gap: 12px; align-items: center; flex-wrap: wrap; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+  .toolbar h1 { font-size: 18px; color: #0f766e; display: flex; align-items: center; gap: 8px; margin-right: auto; }
+  .back-link { padding: 6px 14px; background: #6b7280; color: white; border-radius: 6px; text-decoration: none; font-size: 13px; }
+  .toolbar input, .toolbar select { font-family: inherit; font-size: 13px; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; }
+  .btn { padding: 6px 14px; background: #0f766e; color: white; border: 0; border-radius: 6px; cursor: pointer; font-size: 13px; font-family: inherit; }
+
+  .card { background: white; border-radius: 12px; padding: 16px 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); margin-bottom: 14px; }
+  .card h2 { font-size: 14px; color: #6b7280; margin-bottom: 12px; font-weight: 600; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { background: #f3f4f6; color: #555; text-align: left; padding: 7px 8px; font-weight: 600; font-size: 12px; white-space: nowrap; }
+  td { padding: 7px 8px; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+  td.num, th.num { text-align: right; font-family: 'Inter', sans-serif; font-variant-numeric: tabular-nums; }
+  tr.gone td { color: #9ca3af; text-decoration: line-through; background: #fafafa; }
+  tr.gone td.reason { text-decoration: none; color: #b91c1c; font-size: 11px; }
+  .plate-from { color: #b45309; font-weight: 700; font-family: 'Inter', sans-serif; font-size: 15px; }
+  .plate-to   { color: #047857; font-weight: 700; font-family: 'Inter', sans-serif; font-size: 15px; }
+  .flow { white-space: nowrap; }
+  .flow .arrow { color: #0f766e; margin: 0 7px; letter-spacing: -1px; }
+  .flow .liters { margin-left: 14px; font-weight: 700; font-size: 14px; color: #1e3a5f; }
+  .flow .names { margin-left: 12px; font-weight: 400; }
+  tr.gone .flow .arrow, tr.gone .plate-from, tr.gone .plate-to, tr.gone .flow .liters { color: #9ca3af; }
+  .muted { color: #9ca3af; font-size: 11px; }
+
+  .sum-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+  .sum-box { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; }
+  .sum-box .p { font-family: 'Inter', sans-serif; font-weight: 700; font-size: 14px; color: #1e3a5f; }
+  .sum-box .d { font-size: 11px; color: #9ca3af; margin-bottom: 6px; }
+  .sum-box .l { display: flex; justify-content: space-between; font-size: 12px; padding: 1px 0; }
+  .sum-box .net { border-top: 1px solid #f3f4f6; margin-top: 4px; padding-top: 4px; font-weight: 600; }
+  .empty { padding: 28px; text-align: center; color: #9ca3af; font-style: italic; }
+  #status { padding: 10px; color: #6b7280; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="toolbar">
+    <h1>🔄 ประวัติถ่ายโอนน้ำมัน</h1>
+    <label style="font-size:13px;color:#555">ปี</label>
+    <input type="number" id="year-input" value="2026" style="width:90px">
+    <label style="font-size:13px;color:#555">รถ</label>
+    <select id="plate-filter"><option value="">— ทุกคัน —</option></select>
+    <label style="font-size:13px;color:#555;display:flex;align-items:center;gap:4px">
+      <input type="checkbox" id="show-deleted" checked> แสดงรายการที่ลบแล้ว
+    </label>
+    <button class="btn" onclick="reload()">🔄 โหลด</button>
+    <a class="back-link" href="dashboard.html">← Dashboard</a>
+  </div>
+
+  <div id="status">กำลังโหลด...</div>
+  <div id="content"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const SUPABASE_URL = 'https://eurnevjtzxansothqney.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_SOknLoFYH4_kpCEWSWP-TQ_L9L4PR9o';
+const ths = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { db: { schema: 'thira' } });
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtL = n => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
+const fmtDate = iso => { if (!iso) return ''; const [y,m,d] = String(iso).slice(0,10).split('-'); return `${+d}/${+m}/${+y + 543}`; };
+const fmtStamp = ts => {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getDate()}/${d.getMonth()+1}/${d.getFullYear()+543} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+};
+// คุณ RCN เรียกรถด้วยเลขท้าย — log เลยใช้แบบนั้น (ทะเบียนเต็มอยู่ใน tooltip)
+const shortPlate = p => String(p || '').split('-').pop();
+const setStatus = m => { const s = document.getElementById('status'); if (m) { s.textContent = m; s.style.display=''; } else s.style.display='none'; };
+
+// PostgREST ตัดที่ 1000 แถวเสมอ ไม่ว่าจะใส่ limit เท่าไหร่ — ต้องวน range() เอง
+const PAGE = 1000;
+async function fetchAll(makeQuery) {
+  const out = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await makeQuery().range(from, from + PAGE - 1);
+    if (error) throw error;
+    out.push(...data);
+    if (data.length < PAGE) return out;
+  }
+}
+
+let trucks = [];
+
+async function reload() {
+  try {
+    setStatus('กำลังโหลด...');
+    document.getElementById('content').innerHTML = '';
+    const yr = parseInt(document.getElementById('year-input').value) || new Date().getFullYear();
+
+    if (trucks.length === 0) {
+      const t = await ths.from('trucks').select('plate,driver_name').neq('plate', 'XX-XXXX').order('plate');
+      if (t.error) throw t.error;
+      trucks = t.data || [];
+      const sel = document.getElementById('plate-filter');
+      sel.innerHTML = '<option value="">— ทุกคัน —</option>'
+        + trucks.map(x => `<option value="${esc(x.plate)}">${esc(x.plate)} — ${esc(x.driver_name)}</option>`).join('');
+    }
+
+    const rows = await fetchAll(() => ths.from('fuel_transfers').select('*')
+      .gte('date', `${yr}-01-01`).lte('date', `${yr}-12-31`)
+      .order('date', { ascending: false }).order('id', { ascending: false }));
+
+    setStatus(null);
+    render(rows, yr);
+  } catch (e) {
+    setStatus(null);
+    document.getElementById('content').innerHTML =
+      /schema cache|does not exist/i.test(e.message || '')
+        ? `<div class="card"><div class="empty">ยังไม่ได้สร้างตาราง <code>thira.fuel_transfers</code><br>
+             <small>รัน fuel_transfers.sql ใน Supabase SQL Editor ก่อน</small></div></div>`
+        : `<div class="card"><div class="empty" style="color:#b91c1c">❌ ${esc(e.message)}</div></div>`;
+  }
+}
+window.reload = reload;
+
+function render(all, yr) {
+  const plateF = document.getElementById('plate-filter').value;
+  const showDel = document.getElementById('show-deleted').checked;
+
+  const live = all.filter(r => !r.deleted_at);
+  let shown = showDel ? all : live;
+  if (plateF) shown = shown.filter(r => r.from_plate === plateF || r.to_plate === plateF);
+
+  // สรุปรายคัน — นับเฉพาะรายการที่ยังไม่ถูกลบ ไม่งั้นยอดไม่ตรงกับแดชบอร์ด
+  const names = Object.fromEntries(trucks.map(t => [t.plate, t.driver_name]));
+  const boxes = trucks.map(t => {
+    const gave = live.filter(r => r.from_plate === t.plate).reduce((s, r) => s + Number(r.liters || 0), 0);
+    const got  = live.filter(r => r.to_plate   === t.plate).reduce((s, r) => s + Number(r.liters || 0), 0);
+    const net = got - gave;
+    return `<div class="sum-box">
+      <div class="p">${esc(t.plate)}</div>
+      <div class="d">${esc(t.driver_name)}</div>
+      <div class="l"><span style="color:#b45309">ให้ไป</span><span class="num">${gave ? fmtL(gave) + ' ล.' : '—'}</span></div>
+      <div class="l"><span style="color:#047857">รับมา</span><span class="num">${got ? fmtL(got) + ' ล.' : '—'}</span></div>
+      <div class="l net"><span>สุทธิ</span><span class="num" style="color:${net > 0 ? '#047857' : (net < 0 ? '#b45309' : '#9ca3af')}">${net === 0 ? '—' : (net > 0 ? '+' : '−') + fmtL(Math.abs(net)) + ' ล.'}</span></div>
+    </div>`;
+  }).join('');
+
+  const totalLive = live.reduce((s, r) => s + Number(r.liters || 0), 0);
+  const delCount = all.length - live.length;
+
+  // รวมเป็นบรรทัดเดียวตามที่คุณ RCN สั่ง:  2953 ──▶ 1620   20 ลิตร
+  const rowsHtml = shown.map(r => `<tr class="${r.deleted_at ? 'gone' : ''}">
+    <td>${fmtDate(r.date)}</td>
+    <td class="flow" title="${esc(r.from_plate)} → ${esc(r.to_plate)}">
+      <span class="plate-from">${esc(shortPlate(r.from_plate))}</span><span class="arrow">──▶</span><span class="plate-to">${esc(shortPlate(r.to_plate))}</span>
+      <span class="liters num">${fmtL(r.liters)} ลิตร</span>
+      <span class="muted names">${esc(names[r.from_plate] || '')} → ${esc(names[r.to_plate] || '')}</span>
+    </td>
+    <td>${esc(r.note || '')}</td>
+    <td class="muted">${esc(r.created_by || '—')}<br>${fmtStamp(r.created_at)}</td>
+    <td class="reason">${r.deleted_at ? `🗑 ลบโดย ${esc(r.deleted_by || '—')}<br>${fmtStamp(r.deleted_at)}` : ''}</td>
+  </tr>`).join('');
+
+  document.getElementById('content').innerHTML = `
+    <div class="card">
+      <h2>📊 สรุปปี ${yr + 543} — ถ่ายโอน ${live.length} ครั้ง รวม ${fmtL(totalLive)} ล.${delCount ? ` <span style="color:#b91c1c">(ลบไปแล้ว ${delCount} รายการ — ไม่นับในสรุป)</span>` : ''}</h2>
+      <div class="sum-grid">${boxes}</div>
+    </div>
+    <div class="card">
+      <h2>📜 รายการทั้งหมด (${shown.length})</h2>
+      ${shown.length === 0 ? '<div class="empty">— ไม่มีรายการถ่ายโอน —</div>' : `
+      <table>
+        <thead><tr>
+          <th style="width:95px">วันที่</th><th>รายการ</th>
+          <th>หมายเหตุ</th><th style="width:120px">บันทึกโดย</th><th style="width:130px">สถานะ</th>
+        </tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`}
+    </div>`;
+}
+
+document.getElementById('plate-filter').addEventListener('change', reload);
+document.getElementById('show-deleted').addEventListener('change', reload);
+document.getElementById('year-input').value = new Date().getFullYear();
+reload();
+</script>
+</body>
+</html>
